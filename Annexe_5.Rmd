@@ -1,0 +1,129 @@
+---
+title: " Partie 1 : Listes d’exclusions des complications ou morbidités associées (CMA) par les DP"
+output: pdf_document
+classoption: landscape
+geometry: "footskip = 0.5cm, margin = 1cm"
+knit: (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = "/partage/cimmf/projets_rstudio/vberger/comparaison_manuel/output",
+      output_file = "Annexe_5.pdf"
+    )
+  })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, include=FALSE}
+library(dplyr)
+library(knitr)
+library(kableExtra)
+library(flextable)
+```
+
+```{r, include=FALSE}
+duckdb_conn <- DBI::dbConnect(
+    duckdb::duckdb(
+        dbdir = file.path(here::here(), "exclu.db"),
+        config = list(
+            threads = "6",
+            memory_limit = "20GB",
+            temp_directory = "tmp_path/",
+            preserve_insertion_order = "true"
+        ),
+        read_only = TRUE
+    )
+)
+
+con <- pRatihque::connection_database()
+```
+
+```{r, include = FALSE}
+cim <-
+    pRatihque::atihble(con, 'PRD_VUE_NOMPMSI.all_cim10') |>
+    filter(en_cours =="1",
+           nchar(code) > 3) |>
+    select(code) |>
+    collect() |>
+    pRatihque::clean_string() |>
+    arrange(code) |>
+    mutate(num_dp_cim = row_number())
+
+
+liste_exclu <-
+    duckdb::tbl_function(
+        duckdb_conn,
+        "read_parquet('/partage/cimmf/projets_rstudio/veraph/groupeR/inst/extdata/mco/xclu_dpdas_mco_v2027.parquet')"
+    )
+```
+
+
+```{r, include = FALSE}
+df_deb <-
+    liste_exclu |>
+    left_join(cim, by = c("das" = "code"), copy = TRUE) |>
+    dbplyr::window_order(num_dp_cim) |>
+    distinct() |>
+    mutate(
+        dp_point = paste0(
+            substr(dp, 1, 3),
+            ".",
+            substr(dp, 4, 6)
+        ),
+        das_point = paste0(
+            substr(das, 1, 3),
+            ".",
+            substr(das, 4, 6))) |>
+    group_by(dp_point) |>
+    mutate(
+        prev_nombre = lag(num_dp_cim),
+        rupture = as.integer(coalesce(num_dp_cim - prev_nombre != 1, TRUE)),
+        groupe = cumsum(rupture)
+    ) |>
+    arrange(dp_point, num_dp_cim, groupe)
+
+plage <-
+    df_deb |>
+    group_by(dp_point, groupe) |>
+    summarise(
+        code_plage = if_else(n() > 1, paste0(first(das_point), "-", last(das_point)), first(das_point)),
+        .groups = "drop"
+    ) |>
+    collect()
+
+compression_hori <-
+    plage |>
+    arrange(dp_point, groupe) |>
+    group_by(dp_point) |>
+    summarise(
+        codes = stringr::str_flatten(code_plage, collapse = ", "),
+        .groups = "drop"
+    )
+
+compression_verti <-
+    compression_hori |>
+    mutate(groupe_verti = cumsum(codes != lag(codes, default = first(codes)))) |>
+    group_by(groupe_verti, codes) |>
+    summarise(
+        dp_concat = if_else(n() > 1, paste0(first(dp_point), "-", last(dp_point)), first(dp_point)),
+        .groups = "drop"
+    ) |>
+    select(dp_concat, codes) |>
+    dplyr::mutate(dplyr::across(dplyr::everything(), ~ gsub("\\\\", "/", as.character(.x), fixed = TRUE)))
+
+DBI::dbDisconnect(con, shutdown = TRUE)
+DBI::dbDisconnect(duckdb_conn, shutdown = TRUE)
+```
+
+```{r, echo = FALSE}
+flextable(compression_verti) |>
+  width(j = "dp_concat", width = 1.0) |>  # ~5 cm
+  width(j = "codes", width = 8.0) |>      # ~20 cm
+  fontsize(size = 7, part = "all") |>
+  set_table_properties(layout = "fixed")
+```
+
+
