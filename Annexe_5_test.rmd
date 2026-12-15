@@ -1,0 +1,216 @@
+---
+title: ""
+output:
+  pdf_document:
+    latex_engine: pdflatex
+    keep_tex: false
+geometry: "a4paper, margin=1.8cm, footskip=0.8cm"
+fontsize: 10pt
+params:
+  parquet_path: "../source/xclu_dpdas_mco_v2027.parquet"
+header-includes:
+  - \usepackage[T1]{fontenc}
+  - \usepackage[utf8]{inputenc}
+  - \usepackage[french]{babel}
+  - \usepackage{lmodern}
+  - \usepackage{longtable}
+  - \usepackage{array}
+  - \setlength{\LTpre}{6pt}
+  - \setlength{\LTpost}{6pt}
+  - \renewcommand{\arraystretch}{1.15}
+knit: (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = dirname(inputFile),
+      output_file = "Annexe_5_test.pdf"
+    )
+  })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+```{r packages, include=FALSE}
+library(DBI)
+library(duckdb)
+library(dplyr)
+```
+
+```{r compression, include=FALSE}
+# 1. Lecture de la table des exclusions (couples DP / DAS) via DuckDB
+duckdb_conn <- DBI::dbConnect(duckdb::duckdb())
+
+parquet_sql_path <- gsub("'", "''", normalizePath(params$parquet_path, mustWork = TRUE))
+exclu_raw <- DBI::dbGetQuery(
+  duckdb_conn,
+  sprintf("SELECT DISTINCT trim(dp) AS dp, trim(das) AS das FROM read_parquet('%s')", parquet_sql_path)
+)
+DBI::dbDisconnect(duckdb_conn, shutdown = TRUE)
+
+# 2. Référentiel ordonné des codes CIM-10 autorisés en DP (MCO)
+# Note : il ne faut PAS inclure les codes CIM-10 interdits en DP (ex. B95-B98, V-Y),
+# sinon des plages continues de DP comme A-B ou S-T seraient brisées artificiellement.
+# On complète avec un code témoin en U hors U04 (ex. U071) lorsque le référentiel
+# est déduit du seul fichier d'exclusions, afin que U049 seul se compresse en U04 et non U.
+ref_dp <- sort(unique(c(exclu_raw$dp, "U071")), method = "radix")
+
+# Sécurisation de l'auto-exclusion (dp = das) pour toute CMA qui est aussi un DP valide
+# (corrige notamment l'absence de la 1re ligne (A000, A000) dans le parquet source)
+das_dp_valides <- intersect(unique(exclu_raw$das), ref_dp)
+exclu_clean <- bind_rows(
+  exclu_raw,
+  tibble(dp = das_dp_valides, das = das_dp_valides)
+) |>
+  distinct()
+
+# 3. Précalcul des bornes [first_idx, last_idx] de chaque préfixe CIM-10 dans ref_dp
+fmt_cim <- function(code) {
+  ifelse(
+    nchar(code) <= 3L,
+    code,
+    paste0(substr(code, 1L, 3L), ".", substr(code, 4L, nchar(code)))
+  )
+}
+
+max_len <- max(nchar(ref_dp))
+all_prefixes <- unique(unlist(
+  lapply(seq_len(max_len), function(k) substr(ref_dp[nchar(ref_dp) >= k], 1L, k)),
+  use.names = FALSE
+))
+
+first_idx <- setNames(integer(length(all_prefixes)), all_prefixes)
+last_idx  <- setNames(integer(length(all_prefixes)), all_prefixes)
+
+for (k in seq_len(max_len)) {
+  mask <- nchar(ref_dp) >= k
+  pk <- substr(ref_dp[mask], 1L, k)
+  idxs <- which(mask)
+  is_first <- !duplicated(pk)
+  is_last  <- !duplicated(pk, fromLast = TRUE)
+  first_idx[pk[is_first]] <- idxs[is_first]
+  last_idx[pk[is_last]]   <- idxs[is_last]
+}
+
+# 4. Compression d'un intervalle contigu [a, b] d'indices dans ref_dp
+compress_interval <- function(a, b) {
+  ca <- ref_dp[a]
+  cb <- ref_dp[b]
+
+  # Règle A : tout l'intervalle [a, b] couvre exactement un préfixe complet p (ex. Q, E1, T75, A00)
+  for (k in seq_len(nchar(ca))) {
+    p <- substr(ca, 1L, k)
+    if (first_idx[[p]] == a && last_idx[[p]] == b) {
+      return(fmt_cim(p))
+    }
+  }
+
+  # Règle B : code isolé possédant des sous-extensions non incluses -> notation étoilée (ex. M62.89*)
+  if (a == b) {
+    return(paste0(fmt_cim(ca), "*"))
+  }
+
+  # Règle C : plage X-Y avec réduction de chaque borne à son préfixe complet le plus court
+  left_lbl <- NULL
+  for (k in seq_len(nchar(ca))) {
+    p <- substr(ca, 1L, k)
+    if (first_idx[[p]] == a && last_idx[[p]] <= b) {
+      left_lbl <- fmt_cim(p)
+      break
+    }
+  }
+  if (is.null(left_lbl)) {
+    return(paste0(fmt_cim(ca), "*  ", compress_interval(a + 1L, b)))
+  }
+
+  right_lbl <- NULL
+  for (k in seq_len(nchar(cb))) {
+    q <- substr(cb, 1L, k)
+    if (last_idx[[q]] == b && first_idx[[q]] >= a) {
+      right_lbl <- fmt_cim(q)
+      break
+    }
+  }
+  # Si la borne droite possède des extensions exclues au-delà de b -> étoile en fin de plage (ex. O6-O72.0*)
+  if (is.null(right_lbl)) {
+    right_lbl <- paste0(fmt_cim(cb), "*")
+  }
+
+  paste0(left_lbl, "-", right_lbl)
+}
+
+compress_dp_indices <- function(idx_vec) {
+  run_starts <- c(1L, which(diff(idx_vec) > 1L) + 1L)
+  run_ends   <- c(run_starts[-1L] - 1L, length(idx_vec))
+  tokens <- mapply(
+    function(s, e) compress_interval(idx_vec[s], idx_vec[e]),
+    run_starts,
+    run_ends,
+    USE.NAMES = FALSE
+  )
+  paste(tokens, collapse = "  ")
+}
+
+# 5. Agrégation par CMA (das), dédoublonnage des listes uniques de DP excluants et compression
+exclu_indexed <- exclu_clean |>
+  mutate(dp_idx = match(dp, ref_dp)) |>
+  filter(!is.na(dp_idx)) |>
+  arrange(das, dp_idx)
+
+listes_par_cma <- exclu_indexed |>
+  group_by(das) |>
+  summarise(
+    dp_indices = list(dp_idx),
+    signature  = paste(dp_idx, collapse = ","),
+    .groups    = "drop"
+  )
+
+# Dédoublonnage global des listes identiques de DP excluants
+# (Pour reprendre la numérotation exacte de l'Annexe 4, joindre ici la table de correspondance Annexe 4)
+table_annexe5_p1 <- listes_par_cma |>
+  distinct(signature, .keep_all = TRUE) |>
+  mutate(
+    num_liste = row_number(),
+    codes_dp  = vapply(dp_indices, compress_dp_indices, character(1L))
+  ) |>
+  select(num_liste, codes_dp)
+```
+
+### Partie 1 : Listes d'exclusions des complications ou morbidités associées (CMA) par les DP
+
+Colonne 1 : numéro de la liste d'exclusions de la CMA avec les DP (se reporter à l'annexe 4, colonne *n° liste diag*).
+
+Colonne 2 : liste des DP excluant les CMA en question.
+
+**Note explicative pour la lecture des diagnostics de ces listes :**
+
+La présence dans la deuxième colonne du diagnostic X implique aussi la présence de toutes les extensions de ce diagnostic X. Ainsi la présence de A00 implique celle de A00.0, A00.1 et A00.9. Comme M62.890 ne participe pas de certaines exclusions de M62.89, celui-ci est noté « M62.89\* ».
+
+L'écriture X-Y désigne tous les codes CIM--10 compris entre X et Y (par ordre alphabétique des codes).
+
+```{r render_table, results='asis'}
+escape_latex <- function(x) {
+  x <- gsub("\\", "\\textbackslash{}", x, fixed = TRUE)
+  x <- gsub("([#$%&_{}])", "\\\\\\1", x, perl = TRUE)
+  x <- gsub("~", "\\textasciitilde{}", x, fixed = TRUE)
+  x <- gsub("^", "\\textasciicircum{}", x, fixed = TRUE)
+  # Deux espaces entre codes -> espace un peu plus large autorisant le retour à la ligne
+  x <- gsub("  ", " \\hspace{0.35em}", x, fixed = TRUE)
+  x
+}
+
+lignes_tex <- sprintf(
+  "%d & %s \\\\ \\hline",
+  table_annexe5_p1$num_liste,
+  escape_latex(table_annexe5_p1$codes_dp)
+)
+
+cat("\\begingroup\\footnotesize\n")
+cat("\\setlength{\\tabcolsep}{4pt}\n")
+cat("\\begin{longtable}{|r|>{\\raggedright\\arraybackslash}p{\\dimexpr\\textwidth-1.3cm-4\\tabcolsep-3\\arrayrulewidth\\relax}|}\n")
+cat("\\hline\n")
+cat(paste(lignes_tex, collapse = "\n"), "\n")
+cat("\\end{longtable}\n")
+cat("\\endgroup\n")
+```
