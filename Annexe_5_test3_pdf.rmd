@@ -1,0 +1,252 @@
+---
+title: "Annexe 5 — Partie 1 : Exclusions des CMA par les DP (Export PDF)"
+date: ""
+output:
+  pdf_document:
+    latex_engine: pdflatex
+    keep_tex: false
+geometry: "a4paper, margin=1.8cm, footskip=0.8cm"
+fontsize: 10pt
+params:
+  parquet_path: "../source/xclu_dpdas_mco_v2027.parquet"
+header-includes:
+  - \usepackage[T1]{fontenc}
+  - \usepackage[utf8]{inputenc}
+  - \usepackage[french]{babel}
+  - \usepackage{lmodern}
+  - \usepackage{longtable}
+  - \usepackage{array}
+  - \setlength{\LTpre}{6pt}
+  - \setlength{\LTpost}{6pt}
+  - \renewcommand{\arraystretch}{1.15}
+knit: (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = dirname(inputFile),
+      output_file = "Annexe_5_test3_pdf.pdf"
+    )
+  })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+```{r packages, include=FALSE}
+library(DBI)
+library(duckdb)
+library(dplyr)
+```
+
+```{r compute_tranches, include=FALSE}
+# Étape 1 : Chargement des couples d'exclusions DP / CMA depuis le fichier Parquet
+rmd_dir <- tryCatch(
+  dirname(normalizePath(knitr::current_input(dir = TRUE), mustWork = TRUE)),
+  error = function(e) getwd()
+)
+
+resolve_path <- function(path_value, base_dir) {
+  if (grepl("^(/|~|[A-Za-z]:)", path_value)) path_value else file.path(base_dir, path_value)
+}
+
+parquet_file <- normalizePath(resolve_path(params$parquet_path, rmd_dir), mustWork = TRUE)
+
+duckdb_conn <- DBI::dbConnect(duckdb::duckdb())
+parquet_sql <- gsub("'", "''", parquet_file)
+
+exclu_raw <- DBI::dbGetQuery(
+  duckdb_conn,
+  sprintf(
+    "SELECT DISTINCT trim(dp) AS dp, trim(das) AS das FROM read_parquet('%s')",
+    parquet_sql
+  )
+)
+DBI::dbDisconnect(duckdb_conn, shutdown = TRUE)
+
+# Étape 2 : Construction des référentiels CIM-10 et sécurisation des auto-exclusions
+# - ref_dp  : codes CIM-10 autorisés en DP (avec témoin U071 pour compresser U049 en U04 et non U)
+# - ref_cma : les 4 790 codes CMA présents dans les exclusions
+# - ref_cim : union ordonnée servant à interdire la fusion à travers des codes CIM-10 non-CMA
+ref_dp  <- sort(unique(c(exclu_raw$dp, "U071")), method = "radix")
+ref_cma <- sort(unique(exclu_raw$das), method = "radix")
+ref_cim <- sort(unique(c(ref_dp, ref_cma)), method = "radix")
+
+valid_dp_cma <- intersect(ref_cma, ref_dp)
+exclu_clean <- bind_rows(
+  exclu_raw,
+  tibble(dp = valid_dp_cma, das = valid_dp_cma)
+) |>
+  distinct()
+
+# Étape 3 : Précalcul des bornes [first_idx, last_idx] de chaque préfixe CIM-10 dans ref_dp
+fmt_cim <- function(code) {
+  ifelse(
+    nchar(code) <= 3L,
+    code,
+    paste0(substr(code, 1L, 3L), ".", substr(code, 4L, nchar(code)))
+  )
+}
+
+max_len <- max(nchar(ref_dp))
+all_prefixes <- unique(unlist(
+  lapply(seq_len(max_len), function(k) substr(ref_dp[nchar(ref_dp) >= k], 1L, k)),
+  use.names = FALSE
+))
+
+first_idx <- setNames(integer(length(all_prefixes)), all_prefixes)
+last_idx  <- setNames(integer(length(all_prefixes)), all_prefixes)
+
+for (k in seq_len(max_len)) {
+  mask <- nchar(ref_dp) >= k
+  pk <- substr(ref_dp[mask], 1L, k)
+  idxs <- which(mask)
+  is_first <- !duplicated(pk)
+  is_last  <- !duplicated(pk, fromLast = TRUE)
+  first_idx[pk[is_first]] <- idxs[is_first]
+  last_idx[pk[is_last]]   <- idxs[is_last]
+}
+
+# Étape 4 : Compression hiérarchique des listes uniques de DP excluants (1 047 signatures)
+compress_interval <- function(a, b) {
+  ca <- ref_dp[a]
+  cb <- ref_dp[b]
+
+  # Règle A : préfixe complet unique
+  for (k in seq_len(nchar(ca))) {
+    p <- substr(ca, 1L, k)
+    if (first_idx[[p]] == a && last_idx[[p]] == b) {
+      return(fmt_cim(p))
+    }
+  }
+
+  # Règle B : code isolé avec sous-extensions non incluses
+  if (a == b) {
+    return(paste0(fmt_cim(ca), "*"))
+  }
+
+  # Règle C : plage X-Y réduite aux préfixes complets les plus courts
+  left_lbl <- NULL
+  for (k in seq_len(nchar(ca))) {
+    p <- substr(ca, 1L, k)
+    if (first_idx[[p]] == a && last_idx[[p]] <= b) {
+      left_lbl <- fmt_cim(p)
+      break
+    }
+  }
+  if (is.null(left_lbl)) {
+    return(paste0(fmt_cim(ca), "*  ", compress_interval(a + 1L, b)))
+  }
+
+  right_lbl <- NULL
+  for (k in seq_len(nchar(cb))) {
+    q <- substr(cb, 1L, k)
+    if (last_idx[[q]] == b && first_idx[[q]] >= a) {
+      right_lbl <- fmt_cim(q)
+      break
+    }
+  }
+  if (is.null(right_lbl)) {
+    right_lbl <- paste0(fmt_cim(cb), "*")
+  }
+
+  paste0(left_lbl, "-", right_lbl)
+}
+
+compress_dp_indices <- function(idx_vec) {
+  run_starts <- c(1L, which(diff(idx_vec) > 1L) + 1L)
+  run_ends   <- c(run_starts[-1L] - 1L, length(idx_vec))
+  tokens <- mapply(
+    function(s, e) compress_interval(idx_vec[s], idx_vec[e]),
+    run_starts,
+    run_ends,
+    USE.NAMES = FALSE
+  )
+  paste(tokens, collapse = "  ")
+}
+
+cma_lists <- exclu_clean |>
+  mutate(dp_idx = match(dp, ref_dp)) |>
+  filter(!is.na(dp_idx)) |>
+  arrange(das, dp_idx) |>
+  group_by(das) |>
+  summarise(
+    dp_indices = list(dp_idx),
+    signature  = paste(dp_idx, collapse = ","),
+    .groups    = "drop"
+  )
+
+unique_dp_lists <- cma_lists |>
+  distinct(signature, .keep_all = TRUE) |>
+  transmute(
+    signature,
+    codes_dp = vapply(dp_indices, compress_dp_indices, character(1L))
+  )
+
+# Étape 5 : Construction des tranches alphabétiques explicites de codes CMA (1 482 tranches)
+cma_ordered <- cma_lists |>
+  select(das, signature) |>
+  left_join(unique_dp_lists, by = "signature") |>
+  mutate(cim_idx = match(das, ref_cim)) |>
+  arrange(cim_idx) |>
+  mutate(
+    is_break = (signature != lag(signature, default = "")) |
+      (cim_idx - lag(cim_idx, default = -99L) != 1L),
+    tranche_id = cumsum(is_break)
+  )
+
+cma_tranches_table <- cma_ordered |>
+  group_by(tranche_id) |>
+  summarise(
+    Tranche_CMA = if_else(
+      n() > 1L,
+      paste0(fmt_cim(first(das)), "-", fmt_cim(last(das))),
+      fmt_cim(first(das))
+    ),
+    Codes_DP_excluants = first(codes_dp),
+    .groups = "drop"
+  ) |>
+  select(Tranche_CMA, Codes_DP_excluants)
+```
+
+Colonne 1 (`Tranche CMA`) : code CMA isolé ou tranche alphabétique explicite de codes CMA consécutifs dans la CIM--10 partageant la même liste d'exclusions (`A00.0` à `Z99.8`).
+
+Colonne 2 (`Codes DP excluants`) : liste des diagnostics principaux (DP) excluant les CMA de la tranche correspondante.
+
+**Note explicative pour la lecture des diagnostics de la colonne 2 :**
+
+La présence dans la deuxième colonne du diagnostic X implique aussi la présence de toutes les extensions de ce diagnostic X. Ainsi la présence de A00 implique celle de A00.0, A00.1 et A00.9. Comme M62.890 ne participe pas de certaines exclusions de M62.89, celui-ci est noté « M62.89\* ».
+
+L'écriture X-Y désigne tous les codes CIM--10 compris entre X et Y (par ordre alphabétique des codes).
+
+```{r step6_render_pdf_table, results='asis'}
+# Étape 6 : Mise en forme LaTeX (longtable multi-pages) et export PDF
+escape_latex <- function(x) {
+  x <- gsub("\\", "\\textbackslash{}", x, fixed = TRUE)
+  x <- gsub("([#$%&_{}])", "\\\\\\1", x, perl = TRUE)
+  x <- gsub("~", "\\textasciitilde{}", x, fixed = TRUE)
+  x <- gsub("^", "\\textasciicircum{}", x, fixed = TRUE)
+  # Deux espaces entre codes -> espace un peu plus large autorisant le retour à la ligne
+  x <- gsub("  ", " \\hspace{0.35em}", x, fixed = TRUE)
+  x
+}
+
+lignes_tex <- sprintf(
+  "%s & %s \\\\ \\hline",
+  escape_latex(cma_tranches_table$Tranche_CMA),
+  escape_latex(cma_tranches_table$Codes_DP_excluants)
+)
+
+cat("\\begingroup\\footnotesize\n")
+cat("\\setlength{\\tabcolsep}{4pt}\n")
+cat("\\begin{longtable}{|>{\\raggedright\\arraybackslash}p{2.9cm}|>{\\raggedright\\arraybackslash}p{\\dimexpr\\textwidth-2.9cm-4\\tabcolsep-3\\arrayrulewidth\\relax}|}\n")
+cat("\\hline\n")
+cat("\\textbf{Tranche CMA} & \\textbf{Codes DP excluants} \\\\ \\hline\n")
+cat("\\endfirsthead\n")
+cat("\\hline\n")
+cat("\\textbf{Tranche CMA} & \\textbf{Codes DP excluants} \\\\ \\hline\n")
+cat("\\endhead\n")
+cat(paste(lignes_tex, collapse = "\n"), "\n")
+cat("\\end{longtable}\n")
+cat("\\endgroup\n")
+```
