@@ -41,16 +41,38 @@ library(dplyr)
 
 ```{r compute_tranches, include=FALSE}
 # Étape 1 : Chargement des couples d'exclusions DP / CMA depuis le fichier Parquet
-rmd_dir <- tryCatch(
-  dirname(normalizePath(knitr::current_input(dir = TRUE), mustWork = TRUE)),
-  error = function(e) getwd()
-)
+get_rmd_dir <- function() {
+  in_knit <- tryCatch(knitr::current_input(dir = TRUE), error = function(e) NULL)
+  if (!is.null(in_knit) && nzchar(in_knit)) {
+    return(dirname(normalizePath(in_knit, mustWork = TRUE)))
+  }
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+    doc_path <- tryCatch(rstudioapi::getSourceEditorContext()$path, error = function(e) "")
+    if (!is.null(doc_path) && nzchar(doc_path) && file.exists(doc_path)) {
+      return(dirname(normalizePath(doc_path, mustWork = TRUE)))
+    }
+  }
+  if (dir.exists("production_manuels") && !file.exists("../source/xclu_dpdas_mco_v2027.parquet") &&
+      file.exists("source/xclu_dpdas_mco_v2027.parquet")) {
+    return(normalizePath("production_manuels", mustWork = TRUE))
+  }
+  normalizePath(getwd(), mustWork = TRUE)
+}
 
 resolve_path <- function(path_value, base_dir) {
   if (grepl("^(/|~|[A-Za-z]:)", path_value)) path_value else file.path(base_dir, path_value)
 }
 
-parquet_file <- normalizePath(resolve_path(params$parquet_path, rmd_dir), mustWork = TRUE)
+rmd_dir <- get_rmd_dir()
+
+parquet_param <- if (exists("params", inherits = TRUE) && is.list(params) &&
+                     !is.null(params$parquet_path) && nzchar(params$parquet_path)) {
+  params$parquet_path
+} else {
+  "../source/xclu_dpdas_mco_v2027.parquet"
+}
+
+parquet_file <- normalizePath(resolve_path(parquet_param, rmd_dir), mustWork = TRUE)
 
 duckdb_conn <- DBI::dbConnect(duckdb::duckdb())
 parquet_sql <- gsub("'", "''", parquet_file)
