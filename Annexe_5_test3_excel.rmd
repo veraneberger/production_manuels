@@ -1,0 +1,308 @@
+---
+title: "Annexe 5 — Partie 1 : Exclusions des CMA par les DP (Export Excel)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+params:
+  parquet_path: "../source/xclu_dpdas_mco_v2027.parquet"
+  excel_path: "Annexe_5_test3_excel.xlsx"
+knit: (function(inputFile, encoding) {
+    rmarkdown::render(
+      inputFile,
+      encoding = encoding,
+      output_dir = dirname(inputFile),
+      output_file = "Annexe_5_test3_excel.html"
+    )
+  })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+Ce document détaille pas à pas la construction du classeur Excel **`Annexe_5_test3_excel.xlsx`** à partir de la table brute des couples d'exclusions `(dp, das)` du PMSI MCO :
+
+- **Colonne 1 (`Tranche_CMA`)** : tranches alphabétiques explicites de codes CMA (`A00.0-A02.0`, `A02.1`, etc.), triées de `A00.0` à `Z99.8`, en ne fusionnant que des codes strictement consécutifs dans la CIM-10 partageant la même liste d'exclusions.
+- **Colonne 2 (`Codes_DP_excluants`)** : liste compressée des diagnostics principaux (DP) excluant la tranche de CMA correspondante, selon la notation hiérarchique officielle de l'Annexe 5 (préfixes complets, plages `X-Y` et notation étoilée `*`).
+
+```{r packages}
+library(DBI)
+library(duckdb)
+library(dplyr)
+library(openxlsx)
+library(knitr)
+```
+
+## Étape 1 : Chargement des couples d'exclusions DP / CMA
+
+On résout les chemins d'entrée/sortie relativement à l'emplacement du fichier `.rmd` (afin que l'exécution fonctionne aussi bien depuis RStudio qu'en ligne de commande), puis on extrait via **DuckDB** l'ensemble des couples distincts `(dp, das)` du fichier Parquet source.
+
+```{r step1_load_parquet}
+rmd_dir <- tryCatch(
+  dirname(normalizePath(knitr::current_input(dir = TRUE), mustWork = TRUE)),
+  error = function(e) getwd()
+)
+
+resolve_path <- function(path_value, base_dir) {
+  if (grepl("^(/|~|[A-Za-z]:)", path_value)) path_value else file.path(base_dir, path_value)
+}
+
+parquet_file <- normalizePath(resolve_path(params$parquet_path, rmd_dir), mustWork = TRUE)
+excel_file   <- resolve_path(params$excel_path, rmd_dir)
+
+duckdb_conn <- DBI::dbConnect(duckdb::duckdb())
+parquet_sql <- gsub("'", "''", parquet_file)
+
+exclu_raw <- DBI::dbGetQuery(
+  duckdb_conn,
+  sprintf(
+    "SELECT DISTINCT trim(dp) AS dp, trim(das) AS das FROM read_parquet('%s')",
+    parquet_sql
+  )
+)
+DBI::dbDisconnect(duckdb_conn, shutdown = TRUE)
+
+cat(sprintf(
+  "Couples distincts lus : %d | DP distincts : %d | CMA (das) distinctes : %d\n",
+  nrow(exclu_raw),
+  length(unique(exclu_raw$dp)),
+  length(unique(exclu_raw$das))
+))
+```
+
+## Étape 2 : Construction des référentiels CIM-10 et sécurisation des auto-exclusions
+
+Trois référentiels triés par ordre alphabétique strict (`method = "radix"`, ordre ASCII des codes CIM-10) sont construits :
+
+1. **`ref_dp`** : codes CIM-10 autorisés en DP en MCO. On n'y inclut pas les codes interdits en DP (ex. `B95-B98`, `V-Y`), sinon des plages continues de DP comme `A-B` ou `S-T` seraient brisées artificiellement. On ajoute le témoin valide `"U071"` afin que `U049` (seul code en `U` présent dans les exclusions) se compresse en `U04` et non en `U` tout entier.
+2. **`ref_cma`** : les 4 790 codes CMA (`das`) présents dans les exclusions.
+3. **`ref_cim`** : union ordonnée de `ref_dp` et `ref_cma` (référentiel CIM-10 reconstitué depuis la table d'exclusions). Il sert à vérifier la **contiguïté stricte** entre deux CMA à l'étape 5 : si un code CIM-10 non-CMA s'intercale entre deux CMA (ex. `A22.8`–`A24.0` entre `A22.7` et `A24.1`), on interdit de les fusionner en une fausse tranche `A22.7-A24.1`. *(Remarque : pour une future campagne PMSI, si deux CMA partageant la même liste encadraient un code simultanément interdit en DP et non-CMA absent de `union(ref_dp, ref_cma)`, il conviendrait d'alimenter `ref_cim` avec la nomenclature complète des codes CIM-10 actifs ; sur `v2027`, aucune des 1 482 tranches n'est concernée.)*
+
+Enfin, on sécurise l'**auto-exclusion `(code, code)`** pour toute CMA qui est également un DP autorisé (corrige notamment l'absence de `(A000, A000)` dans le Parquet brut).
+
+```{r step2_referentials}
+ref_dp  <- sort(unique(c(exclu_raw$dp, "U071")), method = "radix")
+ref_cma <- sort(unique(exclu_raw$das), method = "radix")
+ref_cim <- sort(unique(c(ref_dp, ref_cma)), method = "radix")
+
+valid_dp_cma <- intersect(ref_cma, ref_dp)
+exclu_clean <- bind_rows(
+  exclu_raw,
+  tibble(dp = valid_dp_cma, das = valid_dp_cma)
+) |>
+  distinct()
+
+cat(sprintf(
+  "Taille des référentiels -> ref_dp : %d | ref_cma : %d | ref_cim : %d | Couples après sécurisation : %d\n",
+  length(ref_dp), length(ref_cma), length(ref_cim), nrow(exclu_clean)
+))
+```
+
+## Étape 3 : Précalcul des bornes de chaque préfixe CIM-10 dans le référentiel des DP
+
+Pour compresser rapidement les listes de DP excluants, on associe à chaque préfixe possible `p` (de 1 caractère comme `A` jusqu'au code complet) l'indice du premier code (`first_idx[p]`) et du dernier code (`last_idx[p]`) qu'il couvre dans `ref_dp`. La fonction `fmt_cim()` formate tout code CIM-10 avec un point après le 3e caractère (`A000` $\rightarrow$ `A00.0`).
+
+```{r step3_prefix_bounds}
+fmt_cim <- function(code) {
+  ifelse(
+    nchar(code) <= 3L,
+    code,
+    paste0(substr(code, 1L, 3L), ".", substr(code, 4L, nchar(code)))
+  )
+}
+
+max_len <- max(nchar(ref_dp))
+all_prefixes <- unique(unlist(
+  lapply(seq_len(max_len), function(k) substr(ref_dp[nchar(ref_dp) >= k], 1L, k)),
+  use.names = FALSE
+))
+
+first_idx <- setNames(integer(length(all_prefixes)), all_prefixes)
+last_idx  <- setNames(integer(length(all_prefixes)), all_prefixes)
+
+for (k in seq_len(max_len)) {
+  mask <- nchar(ref_dp) >= k
+  pk <- substr(ref_dp[mask], 1L, k)
+  idxs <- which(mask)
+  is_first <- !duplicated(pk)
+  is_last  <- !duplicated(pk, fromLast = TRUE)
+  first_idx[pk[is_first]] <- idxs[is_first]
+  last_idx[pk[is_last]]   <- idxs[is_last]
+}
+```
+
+## Étape 4 : Compression hiérarchique des listes uniques de DP excluants
+
+Chaque intervalle contigu `[a, b]` d'indices dans `ref_dp` est réduit selon trois règles :
+
+- **Règle A** : si `[a, b]` couvre intégralement un préfixe `p` (ex. `Q`, `E1`, `A00`), on écrit directement ce préfixe formaté.
+- **Règle B** : si `a == b` mais que le code possède des sous-extensions non exclues (ex. `M62.89` sans `M62.890`), on ajoute une étoile (`M62.89*`).
+- **Règle C** : sinon, on forme une plage `borne_gauche-borne_droite` en réduisant chaque extrémité à son préfixe complet le plus court (avec étoile si la borne ne couvre pas ses propres extensions).
+
+La compression est exécutée **une seule fois par liste unique** (1 047 signatures distinctes), puis rattachée à chacune des 4 790 CMA.
+
+```{r step4_compress_dp}
+compress_interval <- function(a, b) {
+  ca <- ref_dp[a]
+  cb <- ref_dp[b]
+
+  # Règle A : préfixe complet unique
+  for (k in seq_len(nchar(ca))) {
+    p <- substr(ca, 1L, k)
+    if (first_idx[[p]] == a && last_idx[[p]] == b) {
+      return(fmt_cim(p))
+    }
+  }
+
+  # Règle B : code isolé avec sous-extensions non incluses
+  if (a == b) {
+    return(paste0(fmt_cim(ca), "*"))
+  }
+
+  # Règle C : plage X-Y réduite aux préfixes complets les plus courts
+  left_lbl <- NULL
+  for (k in seq_len(nchar(ca))) {
+    p <- substr(ca, 1L, k)
+    if (first_idx[[p]] == a && last_idx[[p]] <= b) {
+      left_lbl <- fmt_cim(p)
+      break
+    }
+  }
+  if (is.null(left_lbl)) {
+    return(paste0(fmt_cim(ca), "*  ", compress_interval(a + 1L, b)))
+  }
+
+  right_lbl <- NULL
+  for (k in seq_len(nchar(cb))) {
+    q <- substr(cb, 1L, k)
+    if (last_idx[[q]] == b && first_idx[[q]] >= a) {
+      right_lbl <- fmt_cim(q)
+      break
+    }
+  }
+  if (is.null(right_lbl)) {
+    right_lbl <- paste0(fmt_cim(cb), "*")
+  }
+
+  paste0(left_lbl, "-", right_lbl)
+}
+
+compress_dp_indices <- function(idx_vec) {
+  run_starts <- c(1L, which(diff(idx_vec) > 1L) + 1L)
+  run_ends   <- c(run_starts[-1L] - 1L, length(idx_vec))
+  tokens <- mapply(
+    function(s, e) compress_interval(idx_vec[s], idx_vec[e]),
+    run_starts,
+    run_ends,
+    USE.NAMES = FALSE
+  )
+  paste(tokens, collapse = "  ")
+}
+
+# Agrégation des indices de DP excluants par CMA
+cma_lists <- exclu_clean |>
+  mutate(dp_idx = match(dp, ref_dp)) |>
+  filter(!is.na(dp_idx)) |>
+  arrange(das, dp_idx) |>
+  group_by(das) |>
+  summarise(
+    dp_indices = list(dp_idx),
+    signature  = paste(dp_idx, collapse = ","),
+    .groups    = "drop"
+  )
+
+# Calcul unique de l'écriture compressée pour chacune des 1 047 listes distinctes
+unique_dp_lists <- cma_lists |>
+  distinct(signature, .keep_all = TRUE) |>
+  transmute(
+    signature,
+    codes_dp = vapply(dp_indices, compress_dp_indices, character(1L))
+  )
+
+cat(sprintf("Nombre de listes uniques de DP excluants : %d\n", nrow(unique_dp_lists)))
+```
+
+## Étape 5 : Construction des tranches alphabétiques explicites de codes CMA
+
+On ordonne toutes les CMA en ordre alphabétique strict (`match(das, ref_cim)`) et l'on ouvre une nouvelle tranche dès que l'une des deux conditions suivantes est rencontrée :
+
+1. La liste de DP excluants (`signature`) change par rapport à la CMA précédente ;
+2. Un ou plusieurs codes CIM-10 non-CMA s'intercalent dans `ref_cim` (`cim_idx - lag(cim_idx) != 1L`).
+
+Chaque groupe contigu est alors résumé explicitement sous la forme `PremierCode-DernierCode` (ex. `A00.0-A02.0`) s'il comporte au moins deux CMA consécutives, ou par le code seul (ex. `A02.1`) s'il est isolé.
+
+```{r step5_cma_tranches}
+cma_ordered <- cma_lists |>
+  select(das, signature) |>
+  left_join(unique_dp_lists, by = "signature") |>
+  mutate(cim_idx = match(das, ref_cim)) |>
+  arrange(cim_idx) |>
+  mutate(
+    is_break = (signature != lag(signature, default = "")) |
+      (cim_idx - lag(cim_idx, default = -99L) != 1L),
+    tranche_id = cumsum(is_break)
+  )
+
+cma_tranches_table <- cma_ordered |>
+  group_by(tranche_id) |>
+  summarise(
+    Tranche_CMA = if_else(
+      n() > 1L,
+      paste0(fmt_cim(first(das)), "-", fmt_cim(last(das))),
+      fmt_cim(first(das))
+    ),
+    Codes_DP_excluants = first(codes_dp),
+    .groups = "drop"
+  ) |>
+  select(Tranche_CMA, Codes_DP_excluants)
+
+cat(sprintf(
+  "Nombre total de tranches alphabétiques de CMA générées : %d\n",
+  nrow(cma_tranches_table)
+))
+```
+
+## Étape 6 : Mise en forme et export du fichier Excel
+
+On exporte la table finale dans un classeur Excel (`.xlsx`) comportant un onglet `Exclusions_CMA_DP` mis en forme pour faciliter la recherche et la lecture :
+
+- Ligne d'en-tête en gras sur fond gris clair, figée au défilement (`freezePane`) ;
+- Filtre automatique Excel activé sur les deux colonnes (`addFilter`) ;
+- Retour à la ligne automatique (`wrapText = TRUE`) sur la colonne des DP excluants.
+
+```{r step6_export_excel}
+wb <- openxlsx::createWorkbook()
+sheet_name <- "Exclusions_CMA_DP"
+openxlsx::addWorksheet(wb, sheetName = sheet_name)
+
+openxlsx::writeData(wb, sheet = sheet_name, x = cma_tranches_table, startCol = 1, startRow = 1)
+
+header_style <- openxlsx::createStyle(
+  textDecoration = "bold",
+  fgFill = "#EAECEE",
+  border = "Bottom",
+  valign = "center"
+)
+col1_style <- openxlsx::createStyle(valign = "top")
+col2_style <- openxlsx::createStyle(valign = "top", wrapText = TRUE)
+
+n_rows_excel <- nrow(cma_tranches_table) + 1L
+openxlsx::addStyle(wb, sheet = sheet_name, style = header_style, rows = 1, cols = 1:2, gridExpand = TRUE)
+openxlsx::addStyle(wb, sheet = sheet_name, style = col1_style, rows = 2:n_rows_excel, cols = 1, gridExpand = TRUE)
+openxlsx::addStyle(wb, sheet = sheet_name, style = col2_style, rows = 2:n_rows_excel, cols = 2, gridExpand = TRUE)
+
+openxlsx::setColWidths(wb, sheet = sheet_name, cols = 1:2, widths = c(22, 110))
+openxlsx::freezePane(wb, sheet = sheet_name, firstRow = TRUE)
+openxlsx::addFilter(wb, sheet = sheet_name, rows = 1, cols = 1:2)
+
+openxlsx::saveWorkbook(wb, file = excel_file, overwrite = TRUE)
+
+cat(sprintf("Fichier Excel généré : %s\n", excel_file))
+
+knitr::kable(
+  head(cma_tranches_table, 15),
+  caption = "Aperçu des 15 premières tranches alphabétiques de CMA"
+)
+```
