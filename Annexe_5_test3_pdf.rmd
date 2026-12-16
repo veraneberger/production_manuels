@@ -209,7 +209,7 @@ cma_tranches_table <- cma_ordered |>
   select(Tranche_CMA, Codes_DP_excluants)
 ```
 
-Colonne 1 (`Tranche CMA`) : code CMA isolé ou tranche alphabétique explicite de codes CMA consécutifs dans la CIM--10 partageant la même liste d'exclusions (`A00.0` à `Z99.8`).
+Colonne 1 (`Tranche CMA`) : code CMA isolé ou tranche alphabétique explicite de codes CMA consécutifs dans la CIM--10 partageant la même liste d'exclusions (`A00.0` à `Z99.4`).
 
 Colonne 2 (`Codes DP excluants`) : liste des diagnostics principaux (DP) excluant les CMA de la tranche correspondante.
 
@@ -222,8 +222,9 @@ L'écriture X-Y désigne tous les codes CIM--10 compris entre X et Y (par ordre 
 ```{r step6_render_pdf_table, results='asis'}
 # Étape 6 : Mise en forme LaTeX (longtable multi-pages) et export PDF
 escape_latex <- function(x) {
-  x <- gsub("\\", "\\textbackslash{}", x, fixed = TRUE)
+  x <- gsub("\\", "\uE000", x, fixed = TRUE)
   x <- gsub("([#$%&_{}])", "\\\\\\1", x, perl = TRUE)
+  x <- gsub("\uE000", "\\textbackslash{}", x, fixed = TRUE)
   x <- gsub("~", "\\textasciitilde{}", x, fixed = TRUE)
   x <- gsub("^", "\\textasciicircum{}", x, fixed = TRUE)
   # Deux espaces entre codes -> espace un peu plus large autorisant le retour à la ligne

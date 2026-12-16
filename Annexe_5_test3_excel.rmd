@@ -24,7 +24,7 @@ knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
 
 Ce document détaille pas à pas la construction du classeur Excel **`Annexe_5_test3_excel.xlsx`** à partir de la table brute des couples d'exclusions `(dp, das)` du PMSI MCO :
 
-- **Colonne 1 (`Tranche_CMA`)** : tranches alphabétiques explicites de codes CMA (`A00.0-A02.0`, `A02.1`, etc.), triées de `A00.0` à `Z99.8`, en ne fusionnant que des codes strictement consécutifs dans la CIM-10 partageant la même liste d'exclusions.
+- **Colonne 1 (`Tranche_CMA`)** : tranches alphabétiques explicites de codes CMA (`A00.0-A02.0`, `A02.1`, etc.), triées de `A00.0` à `Z99.4`, en ne fusionnant que des codes strictement consécutifs dans la CIM-10 partageant la même liste d'exclusions.
 - **Colonne 2 (`Codes_DP_excluants`)** : liste compressée des diagnostics principaux (DP) excluant la tranche de CMA correspondante, selon la notation hiérarchique officielle de l'Annexe 5 (préfixes complets, plages `X-Y` et notation étoilée `*`).
 
 ```{r packages}
